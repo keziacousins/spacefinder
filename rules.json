@@ -842,7 +842,7 @@
       "action": {
         "kind": "manual"
       },
-      "note": "Check which ones are referenced by .python-version / .nvmrc files before removing."
+      "note": "Keep the default version. Before you remove another, check that no project pins it: .python-version (pyenv), .nvmrc (nvm), rust-toolchain.toml or 'rustup override list' (Rust), .sdkmanrc (SDKMAN). Remove it with that manager's own uninstall command."
     }
   ]
 }
