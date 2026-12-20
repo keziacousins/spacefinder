@@ -43,6 +43,11 @@ account for the whole disk.
 you delete the file. Time Machine makes local snapshots. This is the usual
 reason why a large deletion returns no free space.
 
+**Swap file** *(noun)* — A file in the VM volume. It holds the contents of
+memory when the memory is full. macOS makes and removes swap files, and a
+restart removes them. They use space in the container, and no scan of `/`
+examines them.
+
 **Purgeable** *(adjective)* — Of space that macOS reports as free on demand.
 The container releases it when the disk fills. A file scan cannot find this
 space, so the accounting section names it separately.

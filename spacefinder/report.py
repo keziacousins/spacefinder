@@ -59,10 +59,17 @@ def print_overview(info):
 
 
 def print_scan(res, top=25, max_depth=None, show_files=20):
-    print(f"\n{_c('SCAN', BOLD)}  {', '.join(res.roots)}")
+    shown = [r for r in res.roots if r not in set(res.data_extras)]
+    extra = (f" {DIM}(+ {len(res.data_extras)} folders at the Data volume "
+             f"root that / does not reach){RESET}" if res.data_extras else "")
+    print(f"\n{_c('SCAN', BOLD)}  {', '.join(shown)}{extra}")
     print(f"  {res.dir_count:,} dirs, {res.file_count:,} files in "
           f"{res.elapsed:.1f}s  {DIM}(engine: {res.engine}){RESET}")
     print(f"  total {_c(human(res.grand_total), BOLD)}")
+    if res.abandoned:
+        print(f"  {_c('scan abandoned - this total is a lower bound', RED)}")
+        for e in res.errors[-1:]:
+            print(f"  {DIM}{safe_text(e)}{RESET}")
     if res.dedup_saved:
         print(f"  {DIM}{human(res.dedup_saved)} of hard links counted once"
               f"{RESET}")
@@ -112,6 +119,8 @@ def print_accounting(res, info, has_fda: bool):
     unwalkable = 0
     roots = set(res.roots)
     walked_system = any(r == "/" for r in roots)
+    walked_vm = any(r == "/System/Volumes/VM" or
+                    r.startswith("/System/Volumes/VM/") for r in roots)
     for dev, role, consumed in info.volumes:
         # Preboot/Recovery are separate APFS volumes sharing the container;
         # nothing under / reaches them.
@@ -119,6 +128,13 @@ def print_accounting(res, info, has_fda: bool):
             unwalkable += consumed
             print(f"  {human(consumed):>10}  + {role} volume "
                   f"{DIM}(separate APFS volume){RESET}")
+        elif role == "VM" and not walked_vm:
+            # The scan always skips /System/Volumes/VM, so its swap files
+            # were otherwise counted as unexplained -- 11 GB on one machine.
+            unwalkable += consumed
+            print(f"  {human(consumed):>10}  + VM volume "
+                  f"{DIM}(swap files; macOS adds them under memory "
+                  f"pressure){RESET}")
         elif role == "System" and not walked_system:
             unwalkable += consumed
             print(f"  {human(consumed):>10}  + System volume "
@@ -138,8 +154,23 @@ def print_accounting(res, info, has_fda: bool):
     if res.tcc_skipped:
         print(f"  {'?':>10}  + {len(res.tcc_skipped)} folders behind Full "
               f"Disk Access {DIM}(skipped, not probed){RESET}")
-    if res.denied:
-        print(f"  {'?':>10}  + {len(res.denied)} unreadable directories"
+    if res.cloud_skipped:
+        print(f"  {'?':>10}  + {len(res.cloud_skipped)} cloud storage "
+              f"folders {DIM}(skipped; reading them can download files; "
+              f"--include-cloud){RESET}")
+
+    # Data-volume root directories only root can read are named one by one:
+    # they are the usual large unknowns (the Spotlight index, document
+    # versions) and no amount of Full Disk Access opens them.
+    data_root = "/System/Volumes/Data"
+    root_only = sorted(d for d in res.denied
+                       if os.path.dirname(d) == data_root)
+    other_denied = len(res.denied) - len(root_only)
+    for d in root_only:
+        print(f"  {'?':>10}  + {safe_text(d)} {DIM}(only root can read "
+              f"it){RESET}")
+    if other_denied:
+        print(f"  {'?':>10}  + {other_denied} unreadable directories"
               + (f" {_c('- no Full Disk Access', YEL)}"
                  if has_fda is False else ""))
 
@@ -147,9 +178,23 @@ def print_accounting(res, info, has_fda: bool):
     print(f"  {'-' * 10}")
     print(f"  {human(info.used):>10}  volume reports used")
     colour = RED if residual > 20 * 2**30 else YEL if residual > 5 * 2**30 else GRN
-    print(f"  {_c(f'{human(residual):>10}', colour)}  unexplained")
+    if res.abandoned:
+        label = "unexplained - scan abandoned, so this is too high"
+    elif walked_system or data_root in roots:
+        label = "unexplained"
+    else:
+        # A scan of ~ leaves the rest of the Data volume out by design; that
+        # is not a mystery, and calling it one sends people hunting.
+        label = "not scanned, or unexplained (scan / to separate them)"
+    print(f"  {_c(f'{human(residual):>10}', colour)}  {label}")
 
-    if residual > 5 * 2**30 and has_fda is not True:
+    if res.abandoned:
+        print(f"\n  {_c('The scan was abandoned, so its total is low.', RED)}")
+    elif not (walked_system or data_root in roots):
+        if residual > 5 * 2**30:
+            print(f"\n  {DIM}Run 'spacefinder scan /' to see how much of this "
+                  f"is outside the scanned folders.{RESET}")
+    elif residual > 5 * 2**30 and has_fda is not True:
         print(f"\n  {_c('Most of this is probably behind Full Disk Access.', YEL)}")
         print(f"  {DIM}System Settings > Privacy & Security > Full Disk "
               f"Access > add your terminal, then re-run.{RESET}")

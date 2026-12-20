@@ -5,6 +5,7 @@ from __future__ import annotations
 import heapq
 import os
 import queue
+import stat
 import threading
 import time
 from dataclasses import dataclass, field
@@ -28,6 +29,69 @@ ALWAYS_SKIP = {
     "/dev",
     "/.vol",
 }
+
+DATA_ROOT = "/System/Volumes/Data"
+
+
+def both_forms(path: str) -> set[str]:
+    """A path as reached through `/`, and as reached through the Data volume.
+
+    Firmlinks make /Users/x and /System/Volumes/Data/Users/x the same
+    directory.  A skip list that holds only one spelling misses the other, so
+    a scan rooted at the Data volume walked straight into iCloud and the
+    protected folders that the list exists to avoid.
+    """
+    out = {path}
+    if path == DATA_ROOT or not path.startswith("/"):
+        return out
+    if path.startswith(DATA_ROOT + "/"):
+        out.add(path[len(DATA_ROOT):])
+    else:
+        out.add(DATA_ROOT + path)
+    return out
+
+
+# Data-volume root entries that hold firmlinked subtrees (System, usr) or are
+# autofs (home) rather than plain directories.  Used with /usr/share/firmlinks.
+_DATA_ROOT_REACHED = {"System", "usr", "home"}
+
+
+def unreached_data_dirs(data_root: str = DATA_ROOT,
+                        firmlinks: str = "/usr/share/firmlinks") -> list[str]:
+    """Directories at the Data volume root that no path under `/` leads to.
+
+    `/` is the sealed System snapshot.  Only the firmlinked entries of the Data
+    volume appear under it, so a scan of `/` never sees .Spotlight-V100,
+    .DocumentRevisions-V100 or .fseventsd -- which can hold gigabytes, and
+    which skipping /System/Volumes/Data (to avoid counting twice) hides.
+    """
+    reached = set(_DATA_ROOT_REACHED)
+    try:
+        with open(firmlinks, encoding="utf-8") as f:
+            for line in f:
+                parts = line.rstrip("\n").split("\t")
+                if len(parts) == 2 and parts[1]:
+                    reached.add(parts[1].split("/")[0])
+    except OSError:
+        return []           # cannot tell what is reached; claim nothing
+    try:
+        root_dev = os.stat(data_root).st_dev
+        names = os.listdir(data_root)
+    except OSError:
+        return []
+    out = []
+    for name in sorted(names):
+        if name in reached:
+            continue
+        p = os.path.join(data_root, name)
+        try:
+            st = os.lstat(p)
+        except OSError:
+            continue
+        # Same device only: an autofs or other mount here is not this volume.
+        if stat.S_ISDIR(st.st_mode) and st.st_dev == root_dev:
+            out.append(p)
+    return out
 
 # Network-backed File Provider mounts (iCloud Drive, Google Drive, Dropbox,
 # OneDrive).  Skipped by default for two reasons: walking them can block
@@ -98,7 +162,14 @@ class ScanResult:
     denied: list[str] = field(default_factory=list)
     blocked: list[str] = field(default_factory=list)
     tcc_skipped: list[str] = field(default_factory=list)
+    cloud_skipped: list[str] = field(default_factory=list)
+    # Data-volume root directories seeded because `/` was scanned; see
+    # unreached_data_dirs.  They are also in `roots`.
+    data_extras: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    # True when the scan was abandoned with work still queued.  The totals
+    # are then a lower bound, not a measurement.
+    abandoned: bool = False
     dedup_saved: int = 0
     elapsed: float = 0.0
     engine: str = ""
@@ -134,15 +205,22 @@ class Scanner:
                  include_cloud=False, has_fda=None, blocked_cap=32):
         self.engine_name, self.listdir = fastwalk.get_engine(engine)
         self.threads = threads or min(16, (os.cpu_count() or 4) * 2)
-        self.skip = set(ALWAYS_SKIP) | {os.path.realpath(os.path.expanduser(p))
-                                        for p in (skip or ())}
+        self.skip: set[str] = set()
+        for p in ALWAYS_SKIP:
+            self.skip |= both_forms(p)
+        for p in skip or ():
+            self.skip |= both_forms(os.path.realpath(os.path.expanduser(p)))
+        self.cloud_roots: list[str] = []
         if not include_cloud:
-            self.skip |= {os.path.expanduser(p) for p in CLOUD_ROOTS}
+            for p in CLOUD_ROOTS:
+                p = os.path.expanduser(p)
+                self.skip |= both_forms(p)
+                self.cloud_roots.append(p)
         self.tcc_skipped: list[str] = []
         if has_fda is not True:
             for p in TCC_PROTECTED:
                 p = os.path.expanduser(p)
-                self.skip.add(p)
+                self.skip |= both_forms(p)
                 if os.path.isdir(p):
                     self.tcc_skipped.append(p)
         self.top_files_n = top_files
@@ -184,7 +262,17 @@ class Scanner:
                 pass
             self._submitted += 1
             q.put((r, 0))
+        for r in self._data_extras(seeded):
+            try:
+                self._root_devs.add(os.stat(r).st_dev)
+            except OSError:
+                pass
+            seeded.append(r)
+            res.data_extras.append(r)
+            self._submitted += 1
+            q.put((r, 0))
         res.roots = seeded
+        res.cloud_skipped = self._cloud_skipped(seeded)
 
         stop = threading.Event()
         threads = []
@@ -203,6 +291,30 @@ class Scanner:
                          for a, p, lg, m in sorted(self._heap, reverse=True)]
         res.elapsed = time.monotonic() - started
         return res
+
+    @staticmethod
+    def _data_extras(seeded: list[str]) -> list[str]:
+        """Data-volume directories to add because `/` is a root.
+
+        A scan of `/` skips /System/Volumes/Data so it does not count the
+        firmlinked folders twice.  The entries that no firmlink reaches would
+        then go uncounted, so they become roots of their own.
+        """
+        if "/" not in seeded or DATA_ROOT in seeded:
+            return []
+        return [d for d in unreached_data_dirs() if d not in seeded]
+
+    def _cloud_skipped(self, seeded: list[str]) -> list[str]:
+        """Cloud folders that a root contains and the skip list kept out."""
+        out = []
+        for p in self.cloud_roots:
+            for form in sorted(both_forms(p)):
+                inside = any(form == s or form.startswith(s.rstrip("/") + "/")
+                             for s in seeded)
+                if inside and os.path.isdir(form):
+                    out.append(form)
+                    break
+        return out
 
     def _spawn(self, q, res, stop):
         with self._lock:
@@ -249,6 +361,7 @@ class Scanner:
                         f"stopped after {len(res.blocked)} directories blocked "
                         f"-- looks like missing Full Disk Access rather than "
                         f"one unresponsive mount")
+                    res.abandoned = True
                     return
 
             # Replace wedged threads so the queue keeps draining.  Counting
@@ -263,6 +376,7 @@ class Scanner:
                     res.errors.append(
                         f"aborted: {len(self._wedged)} workers blocked on "
                         f"unresponsive directories")
+                    res.abandoned = True
                 return
 
     # -- workers ----------------------------------------------------------
