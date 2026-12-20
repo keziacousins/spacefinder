@@ -703,6 +703,18 @@ class TestRulesSafety(unittest.TestCase):
             self.assertNotIn("--volumes", cmd,
                              f"{r.id} would destroy named Docker volumes")
 
+    def test_toolchain_note_covers_every_manager(self):
+        # The note named only pyenv and nvm pin files, while the rule also
+        # matched rustup and SDKMAN toolchains -- including the default one.
+        r = next(x for x in rules_mod.load_rules()
+                 if x.id == "language-toolchains")
+        pins = {".pyenv": ".python-version", ".nvm": ".nvmrc",
+                ".rustup": "rust-toolchain.toml", ".sdkman": ".sdkmanrc"}
+        for path in r.paths:
+            manager = path.split("/")[1]
+            self.assertIn(manager, pins, f"no pin file known for {path}")
+            self.assertIn(pins[manager], r.note, path)
+
     def test_commands_are_unique_across_rules(self):
         # Two rules sharing a command means it runs twice in one clean.
         cmds = [r.action["command"] for r in rules_mod.load_rules()
