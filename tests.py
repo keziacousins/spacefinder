@@ -527,8 +527,159 @@ class TestBlockedCircuitBreaker(unittest.TestCase):
                             "kept probing past the cap")
             self.assertTrue(any("Full Disk Access" in e for e in res.errors),
                             f"no explanation given: {res.errors}")
+            self.assertTrue(res.abandoned,
+                            "an abandoned scan must say its total is partial")
         finally:
             released.set()
+
+    def test_complete_scan_is_not_abandoned(self):
+        res = Scanner(top_files=5, has_fda=True).scan([self.tmp])
+        self.assertFalse(res.abandoned)
+
+
+class TestDataVolumeSpelling(unittest.TestCase):
+    """A firmlinked path has two spellings; the skip list must hold both."""
+
+    def test_both_forms(self):
+        D = scan_mod.DATA_ROOT
+        self.assertEqual(scan_mod.both_forms("/Users/a"), {"/Users/a", D + "/Users/a"})
+        self.assertEqual(scan_mod.both_forms(D + "/Users/a"),
+                         {"/Users/a", D + "/Users/a"})
+        self.assertEqual(scan_mod.both_forms(D), {D})
+
+    def test_skips_hold_the_data_volume_spelling(self):
+        # Without this, `scan /System/Volumes/Data` read iCloud folders,
+        # blocked on 32 of them and abandoned the scan.
+        sc = Scanner(top_files=5, has_fda=False)
+        D = scan_mod.DATA_ROOT
+        for p in scan_mod.CLOUD_ROOTS + scan_mod.TCC_PROTECTED:
+            self.assertIn(D + os.path.expanduser(p), sc.skip, p)
+        self.assertIn(D + "/home", sc.skip)
+
+
+class TestUnreachedDataDirs(unittest.TestCase):
+    """Data-volume root folders that no path under / reaches."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.data = os.path.join(self.tmp, "Data")
+        for d in ("Users", "Library", "System", "usr", "home",
+                  ".Spotlight-V100", ".fseventsd"):
+            os.makedirs(os.path.join(self.data, d))
+        open(os.path.join(self.data, ".file"), "w").close()
+        self.fl = os.path.join(self.tmp, "firmlinks")
+        with open(self.fl, "w") as f:
+            f.write("/Users\tUsers\n/Library\tLibrary\n"
+                    "/System/Library/Caches\tSystem/Library/Caches\n")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_finds_only_unreached_directories(self):
+        got = scan_mod.unreached_data_dirs(self.data, self.fl)
+        self.assertEqual([os.path.basename(p) for p in got],
+                         [".Spotlight-V100", ".fseventsd"])
+
+    def test_claims_nothing_without_the_firmlink_list(self):
+        self.assertEqual(scan_mod.unreached_data_dirs(
+            self.data, os.path.join(self.tmp, "absent")), [])
+
+    def test_seeded_only_for_a_scan_of_root(self):
+        real = scan_mod.unreached_data_dirs
+        scan_mod.unreached_data_dirs = lambda: ["/x/.Spotlight-V100"]
+        try:
+            self.assertEqual(Scanner._data_extras(["/"]), ["/x/.Spotlight-V100"])
+            self.assertEqual(Scanner._data_extras([self.tmp]), [])
+            self.assertEqual(Scanner._data_extras(["/", scan_mod.DATA_ROOT]), [])
+        finally:
+            scan_mod.unreached_data_dirs = real
+
+
+class TestCloudSkipReported(unittest.TestCase):
+    def test_skipped_cloud_folder_is_named(self):
+        tmp = os.path.realpath(tempfile.mkdtemp())
+        try:
+            cloud = os.path.join(tmp, "CloudStorage")
+            os.makedirs(cloud)
+            sc = Scanner(top_files=5, has_fda=True)
+            sc.cloud_roots = [cloud]
+            sc.skip.add(cloud)
+            res = sc.scan([tmp])
+            self.assertEqual(res.cloud_skipped, [cloud])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class TestAccounting(unittest.TestCase):
+    """The accounting section must name every part of the used space it can."""
+
+    G = 2**30
+
+    def _render(self, roots, volumes, used, scanned, **res_kw):
+        import contextlib
+        import io
+        from spacefinder.sysinfo import VolumeInfo
+        res = scan_mod.ScanResult(roots=list(roots), **res_kw)
+        res.total_alloc = {roots[0]: scanned}
+        info = VolumeInfo(used=used, volumes=volumes)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            report.print_accounting(res, info, has_fda=True)
+        return buf.getvalue()
+
+    def _residual(self, out):
+        line = [l for l in out.splitlines() if "unexplained" in l][0]
+        return line.split()[0] + " " + line.split()[1]
+
+    def test_vm_volume_is_counted(self):
+        out = self._render(["/"], [("disk3s1", "System", 10 * self.G),
+                                   ("disk3s6", "VM", 11 * self.G)],
+                           used=150 * self.G, scanned=139 * self.G)
+        self.assertIn("VM volume", out)
+        self.assertEqual(self._residual(out), "0 B")
+
+    def test_root_only_data_dirs_are_named(self):
+        sp = scan_mod.DATA_ROOT + "/.Spotlight-V100"
+        out = self._render(["/", sp], [], used=100 * self.G,
+                           scanned=90 * self.G, data_extras=[sp],
+                           denied=[sp, "/private/var/x"])
+        self.assertIn(sp, out)
+        self.assertIn("1 unreadable directories", out)
+
+    def test_abandoned_scan_says_so(self):
+        out = self._render(["/"], [], used=100 * self.G, scanned=50 * self.G,
+                           abandoned=True)
+        self.assertIn("abandoned", out)
+
+    def test_data_volume_scan_names_root_only_dirs(self):
+        D = scan_mod.DATA_ROOT
+        out = self._render([D], [], used=100 * self.G, scanned=90 * self.G,
+                           denied=[D + "/.fseventsd"])
+        self.assertIn(D + "/.fseventsd", out)
+        self.assertNotIn("not scanned", out)
+
+    def test_home_scan_does_not_call_the_rest_unexplained(self):
+        out = self._render([os.path.expanduser("~")], [], used=100 * self.G,
+                           scanned=50 * self.G)
+        self.assertIn("not scanned", out)
+
+
+class TestPurgeable(unittest.TestCase):
+    def test_important_free_is_read(self):
+        from spacefinder import sysinfo
+        n = sysinfo.important_free("/")
+        self.assertIsInstance(n, int)
+        self.assertGreater(n, 0)
+
+    def test_purgeable_is_important_minus_available(self):
+        from spacefinder import sysinfo
+        real = sysinfo.important_free
+        sysinfo.important_free = lambda path: 10**15
+        try:
+            info = sysinfo.volume_info()
+            self.assertEqual(info.purgeable, 10**15 - info.free)
+        finally:
+            sysinfo.important_free = real
 
 
 class TestVersion(unittest.TestCase):

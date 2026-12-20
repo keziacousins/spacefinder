@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
 import subprocess
 from dataclasses import dataclass, field
 
@@ -71,12 +70,75 @@ def volume_info(mount: str = "/System/Volumes/Data") -> VolumeInfo:
         if line.startswith("com.apple.TimeMachine"):
             info.snapshots.append(line)
 
-    # "Purgeable": space macOS reports as free-on-demand. statvfs f_bavail
-    # already excludes it, so the gap shows how much is being held back.
-    du = shutil.disk_usage(mount)
-    info.purgeable = max(0, (du.total - du.used) - du.free)
+    # "Purgeable": space macOS frees on demand.  statvfs cannot see it -- its
+    # free and available counts agree on APFS, so any gap between them is
+    # always zero.  Finder's figure comes from the "important usage" capacity,
+    # which counts purgeable space as free; the difference is the purgeable.
+    important = important_free(mount)
+    if important is not None:
+        info.purgeable = max(0, important - info.free)
 
     return info
+
+
+def important_free(path: str) -> int | None:
+    """NSURLVolumeAvailableCapacityForImportantUsageKey for `path`, in bytes.
+
+    Read through the Objective-C runtime with ctypes, which keeps spacefinder
+    inside the standard library.  None if anything about that fails: an
+    unknown figure is reported as unknown, never as zero.
+    """
+    try:
+        import ctypes
+        import ctypes.util
+
+        objc = ctypes.CDLL(ctypes.util.find_library("objc") or "libobjc.dylib")
+        ctypes.CDLL(ctypes.util.find_library("Foundation")
+                    or "/System/Library/Frameworks/Foundation.framework/"
+                       "Foundation")
+    except OSError:
+        return None
+
+    vp = ctypes.c_void_p
+    objc.objc_getClass.restype = vp
+    objc.objc_getClass.argtypes = [ctypes.c_char_p]
+    objc.sel_registerName.restype = vp
+    objc.sel_registerName.argtypes = [ctypes.c_char_p]
+    objc.objc_autoreleasePoolPush.restype = vp
+    objc.objc_autoreleasePoolPop.argtypes = [vp]
+    msg_send = ctypes.cast(objc.objc_msgSend, vp).value
+
+    def send(restype, receiver, selector, *args, argtypes=()):
+        # objc_msgSend must be called through a prototype that matches the
+        # method exactly; on arm64 a variadic call passes arguments wrongly.
+        fn = ctypes.CFUNCTYPE(restype, vp, vp, *argtypes)(msg_send)
+        return fn(receiver, objc.sel_registerName(selector), *args)
+
+    def nsstring(text):
+        return send(vp, objc.objc_getClass(b"NSString"),
+                    b"stringWithUTF8String:", text.encode(),
+                    argtypes=[ctypes.c_char_p])
+
+    pool = objc.objc_autoreleasePoolPush()
+    try:
+        url = send(vp, objc.objc_getClass(b"NSURL"), b"fileURLWithPath:",
+                   nsstring(path), argtypes=[vp])
+        if not url:
+            return None
+        value = vp()
+        ok = send(ctypes.c_bool, url, b"getResourceValue:forKey:error:",
+                  ctypes.byref(value),
+                  nsstring("NSURLVolumeAvailableCapacityForImportantUsageKey"),
+                  None,
+                  argtypes=[ctypes.POINTER(vp), vp, vp])
+        if not ok or not value.value:
+            return None
+        n = send(ctypes.c_longlong, value, b"longLongValue")
+        return n if n > 0 else None
+    except (AttributeError, OSError, ValueError, TypeError):
+        return None
+    finally:
+        objc.objc_autoreleasePoolPop(pool)
 
 
 def human(n: float) -> str:

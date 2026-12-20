@@ -110,15 +110,28 @@ shows the difference.
 
 ```
 ACCOUNTING
-    175.8 GB  files found by this scan
-      6.9 GB  + Preboot volume (separate APFS volume)
-   1000.5 MB  + Recovery volume (separate APFS volume)
+    165.3 GB  files found by this scan
+      6.0 GB  + Preboot volume (separate APFS volume)
+   1001.1 MB  + Recovery volume (separate APFS volume)
+     11.0 GB  + VM volume (swap files; macOS adds them under memory pressure)
+    119.9 MB  + purgeable (macOS releases under pressure)
            ?  + 19 folders behind Full Disk Access (skipped, not probed)
-           ?  + 522 unreadable directories - no Full Disk Access
+           ?  + 2 cloud storage folders (skipped; reading them can download files; --include-cloud)
+           ?  + /System/Volumes/Data/.Spotlight-V100 (only root can read it)
+           ?  + 578 unreadable directories - no Full Disk Access
   ----------
-    221.6 GB  volume reports used
-     37.9 GB  unexplained
+    216.7 GB  volume reports used
+     33.3 GB  unexplained
 ```
+
+spacefinder adds the space that no scan can examine:
+
+- the Preboot, Recovery and VM volumes. The VM volume holds the swap files.
+- the purgeable space. spacefinder reads the figure that Finder uses.
+
+spacefinder also names the folders that it did not examine. These are the
+folders behind Full Disk Access, the cloud storage folders and the unreadable
+directories. It cannot measure them, so it shows a question mark.
 
 A large difference usually has one of these three causes:
 
@@ -129,12 +142,23 @@ A large difference usually has one of these three causes:
    snapshots. A snapshot holds the blocks of a file after you delete the file.
    This is the usual reason why a large deletion gives you no free space. The
    `overview` command lists the snapshots.
-3. **Other APFS volumes use the space.** All of the volumes in one container
-   share the same pool. The Preboot volume and the VM volume can therefore use
-   your free space. A scan of `/` does not find these volumes.
+3. **Only the `root` account can read some folders.** The Spotlight index and
+   the saved document versions are two examples. These folders are at the top
+   of the Data volume, and no path under `/` leads to them. A scan of `/`
+   therefore examines them separately, and spacefinder names each one that it
+   cannot read. To measure one, run `sudo du -sh` on its path.
 
 spacefinder always shows this difference. A total that is short by tens of
 gigabytes, with no explanation, is worse than a total with a known gap.
+
+Two kinds of scan change what the difference means:
+
+- **A scan of your home directory.** spacefinder does not examine the rest of
+  the disk. The accounting section therefore calls the difference "not scanned,
+  or unexplained". A scan of `/` separates the two parts.
+- **An abandoned scan.** spacefinder did not examine every directory, so its
+  total is too low. The accounting section says so, and it marks the difference
+  as too high.
 
 ## Directories that block
 
